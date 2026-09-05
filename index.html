@@ -270,6 +270,9 @@ const DB_STORE = "recordings";
    Box 4 = mastered tier (due every 35 days for a light refresh). */
 const BOX_INTERVALS = [1, 3, 7, 16, 35];
 
+/* Bumped whenever saved state needs reshaping on load — see migrateState(). */
+const SCHEMA_VERSION = 2;
+
 function todayStr(){
   const d = new Date();
   const off = d.getTimezoneOffset();
@@ -291,7 +294,7 @@ function addDays(dateStr, days){
 
 function defaultState(){
   return {
-    version: 1,
+    version: SCHEMA_VERSION,
     createdAt: todayStr(),
     lastOpenDate: null,
     streak: 0,
@@ -303,6 +306,7 @@ function defaultState(){
       journal: {},                       // id -> user's own sentence
       todaysDate: null,
       todaysIds: [],
+      todaysNewIds: [],                  // subset of todaysIds being met for the first time
       todaysIndex: 0,
       sessionTally: {learning:0, getting_there:0, know_well:0}
     },
@@ -318,7 +322,12 @@ function defaultState(){
       history: [] // {id, promptId, date, durationSec, ratings:{}, notes, hasAudio}
     },
     settings: {
-      dailyWordCount: 5,
+      /* One brand-new word a day, introduced first, then everything that's due
+         for revision. The review cap only exists so that coming back after a
+         long break doesn't produce an unmanageable session — anything over it
+         stays due and simply comes back the next day. */
+      dailyNewWordCount: 1,
+      dailyReviewCap: 20,
       voiceURI: null,
       darkMode: false,
       speakingCheckEnabled: true
@@ -345,12 +354,31 @@ function loadState(){
     const base = defaultState();
     const merged = deepMerge(base, parsed);
     reconcileVocabQueue(merged);
+    migrateState(merged);
     return merged;
   }catch(e){
     console.error("Failed to load state, resetting.", e);
     return defaultState();
   }
 }
+/* Schema migrations for states written by an older build.
+   v2: the daily session changed from "N words, reviews first" to "the day's new
+   word(s) first, then everything due." A stack already cached for today was
+   built under the old rules, so drop it and let today be rebuilt the new way
+   rather than making the user wait until tomorrow to see the change. */
+function migrateState(state){
+  const from = state.version || 1;
+  if(from >= SCHEMA_VERSION) return;
+  if(from < 2){
+    state.vocab.todaysDate = null;
+    state.vocab.todaysIds = [];
+    state.vocab.todaysNewIds = [];
+    state.vocab.todaysIndex = 0;
+    if(state.settings) delete state.settings.dailyWordCount;  // superseded
+  }
+  state.version = SCHEMA_VERSION;
+}
+
 /* Built-in word bank + anything the user has imported (locally or via sync).
    Always call this instead of touching VOCAB_DATA directly, so imported words
    behave identically to the built-in ones everywhere in the app. */
@@ -620,6 +648,13 @@ async function deleteRecording(id){
 
 /* ---------- misc utils ---------- */
 function uid(){ return Date.now().toString(36)+Math.random().toString(36).slice(2,8); }
+/* Safe numeric read for settings that may be missing on states saved by an
+   older version of the app (deepMerge fills defaults, but a user could also
+   have typed something odd into a number field). */
+function num(val, fallback){
+  const n = typeof val === "number" ? val : parseInt(val, 10);
+  return (isNaN(n) || n === null) ? fallback : n;
+}
 function shuffle(arr){
   const a = arr.slice();
   for(let i=a.length-1;i>0;i--){
@@ -680,7 +715,7 @@ function renderDashboard(){
 
     <div class="card">
       <h3>Today's plan</h3>
-      ${dashTaskRow("📚", `Learn ${STATE.settings.dailyWordCount} new words`, log.wordsDone, "vocab")}
+      ${dashTaskRow("📚", vocabTaskLabel(), log.wordsDone, "vocab")}
       ${dashTaskRow("✍️", "Do a sentence-structure exercise", log.sentenceDone, "sentences")}
       ${dashTaskRow("🎙️", "Practice a US-accent drill", log.speakingDone, "speaking")}
       ${dashTaskRow("📊", "Practice a data presentation", log.presentationDone, "presentations")}
@@ -751,44 +786,93 @@ function cardStatus(id){
   return c ? c.status : "new";
 }
 
-/* Pick today's flashcard stack: overdue/due reviews first (oldest due first),
-   then new words from the intro queue, then (if the bank is fully seeded and
-   caught up) the soonest upcoming reviews so a session never feels empty. */
+/* Pick today's flashcard stack:
+     1. today's brand-new word(s), chosen at random from everything never studied,
+     2. then every word actually due for revision, oldest due date first.
+   The new word deliberately comes first so it gets full attention while you're
+   freshest; revision follows. The stack is cached per day, so the random pick
+   stays put no matter how many times you reopen the app. */
 function computeTodaysWords(){
   const v = STATE.vocab;
   const t = todayStr();
   if(v.todaysDate === t && v.todaysIds.length){
     return v.todaysIds;
   }
-  const count = STATE.settings.dailyWordCount || 5;
-  const allCardIds = Object.keys(v.cards);
+  const newCount = Math.max(0, num(STATE.settings.dailyNewWordCount, 1));
+  const reviewCap = Math.max(0, num(STATE.settings.dailyReviewCap, 20));
 
-  const due = allCardIds.filter(id => v.cards[id].dueDate && v.cards[id].dueDate <= t);
-  due.sort((a,b)=> v.cards[a].dueDate.localeCompare(v.cards[b].dueDate));
+  // 1. New word(s) — random draw from the never-yet-studied pool.
+  const newPicks = shuffle(v.queue).slice(0, newCount);
 
-  const picks = due.slice(0, count);
-  let remaining = count - picks.length;
+  // 2. Everything genuinely due. Anything beyond the cap isn't lost — it stays
+  //    due and comes back tomorrow, which is how spaced repetition is meant to work.
+  const due = Object.keys(v.cards)
+    .filter(id => v.cards[id].dueDate && v.cards[id].dueDate <= t && newPicks.indexOf(id) === -1)
+    .sort((a,b)=> v.cards[a].dueDate.localeCompare(v.cards[b].dueDate))
+    .slice(0, reviewCap);
 
-  if(remaining > 0){
-    const newPick = v.queue.slice(0, remaining);
-    picks.push(...newPick);
-    remaining -= newPick.length;
-  }
+  let picks = newPicks.concat(due);
 
-  if(remaining > 0){
-    const upcoming = allCardIds
-      .filter(id => v.cards[id].dueDate && !picks.includes(id))
+  // Only when there's genuinely nothing to do — every word seen, nothing due —
+  // pull the soonest upcoming reviews forward so the session isn't empty.
+  if(picks.length === 0){
+    picks = Object.keys(v.cards)
+      .filter(id => v.cards[id].dueDate)
       .sort((a,b)=> v.cards[a].dueDate.localeCompare(v.cards[b].dueDate))
-      .slice(0, remaining);
-    picks.push(...upcoming);
+      .slice(0, 5);
   }
 
   v.todaysDate = t;
   v.todaysIds = picks;
+  v.todaysNewIds = newPicks;
   v.todaysIndex = 0;
   v.sessionTally = {learning:0, getting_there:0, know_well:0};
   saveState();
   return picks;
+}
+/* Forces today's stack to be rebuilt on the next render — used when the daily
+   counts change, so the new setting takes effect immediately instead of
+   tomorrow. Ratings already given are kept: they live on the cards themselves,
+   and anything already rated is no longer due, so it won't reappear. */
+function resetTodaysStack(){
+  STATE.vocab.todaysDate = null;
+  STATE.vocab.todaysIds = [];
+  STATE.vocab.todaysNewIds = [];
+  STATE.vocab.todaysIndex = 0;
+}
+function isNewToday(id){
+  return (STATE.vocab.todaysNewIds || []).indexOf(id) !== -1;
+}
+/* Shared phrasing so the dashboard, the vocabulary header and Settings all
+   describe the same schedule. */
+function newWordsPerDayLabel(sentenceCase){
+  const n = num(STATE.settings.dailyNewWordCount, 1);
+  if(n === 0) return sentenceCase ? "Revision only — no new words" : "Revision only";
+  const s = n === 1 ? "1 new word" : `${n} new words`;
+  return sentenceCase ? `Learn ${s}` : s;
+}
+/* Dashboard row label showing the real shape of today's session. Read-only:
+   it must not materialise (and save) today's stack as a side effect of simply
+   rendering the home screen. */
+function vocabTaskLabel(){
+  const v = STATE.vocab;
+  const t = todayStr();
+  let newN, dueN;
+  if(v.todaysDate === t && v.todaysIds.length){
+    newN = (v.todaysNewIds || []).length;
+    dueN = v.todaysIds.length - newN;
+  } else {
+    newN = Math.min(Math.max(0, num(STATE.settings.dailyNewWordCount, 1)), v.queue.length);
+    dueN = Math.min(
+      Object.keys(v.cards).filter(id => v.cards[id].dueDate && v.cards[id].dueDate <= t).length,
+      Math.max(0, num(STATE.settings.dailyReviewCap, 20))
+    );
+  }
+  const bits = [];
+  if(newN > 0) bits.push(newN === 1 ? "1 new word" : `${newN} new words`);
+  if(dueN > 0) bits.push(dueN === 1 ? "1 review" : `${dueN} reviews`);
+  if(bits.length === 0) return "Vocabulary — all caught up";
+  return "Learn " + bits.join(" + ");
 }
 
 /* Import a batch of new word entries (as authored by Claude in the same shape
@@ -889,7 +973,7 @@ function renderVocab(){
 
   root.innerHTML = `
     <h1>Vocabulary</h1>
-    <p class="muted small">Learn ${STATE.settings.dailyWordCount} new words a day with flashcards, then revisit them on a spaced-repetition schedule.</p>
+    <p class="muted small">${newWordsPerDayLabel(true)} a day with flashcards, then revise words already in progress on a spaced-repetition schedule.</p>
     <div class="tabs">
       <div class="tabchip ${vocabSubTab==='today'?'active':''}" data-tab="today">Today's Flashcards</div>
       <div class="tabchip ${vocabSubTab==='browse'?'active':''}" data-tab="browse">All Words</div>
@@ -915,7 +999,7 @@ function renderTodayFlashcards(content){
   const idx = STATE.vocab.todaysIndex;
 
   if(ids.length === 0){
-    content.innerHTML = `<div class="empty-state">🎉 Nothing due right now — you've worked through every word in the bank!<br>Come back tomorrow for your next review batch.</div>`;
+    content.innerHTML = `<div class="empty-state">🎉 Nothing due right now — you've worked through every word in the bank!<br>Come back tomorrow for your next review batch, or add more words in Settings.</div>`;
     return;
   }
 
@@ -930,7 +1014,7 @@ function renderTodayFlashcards(content){
   content.innerHTML = `
     <div class="row between small muted" style="margin-bottom:6px;">
       <button class="btn ghost small" data-act="prev" ${idx===0?'disabled':''}>‹ Prev</button>
-      <span>Card ${idx+1} of ${ids.length}</span>
+      <span>Card ${idx+1} of ${ids.length} · ${isNewToday(w.id) ? '<strong style="color:var(--accent);">New word</strong>' : 'Review'}</span>
       <button class="btn ghost small" data-act="skip">Skip ›</button>
     </div>
     <div class="progress-track" style="margin-bottom:14px;"><div class="progress-fill" style="width:${Math.round((idx)/ids.length*100)}%"></div></div>
@@ -1038,13 +1122,25 @@ function renderDashboardIfMounted(){
   if(currentView === "dashboard") renderDashboard();
 }
 
+function sessionShapeLine(){
+  const v = STATE.vocab;
+  const newN = (v.todaysNewIds || []).length;
+  const total = (v.todaysIds || []).length;
+  const revN = Math.max(0, total - newN);
+  const bits = [];
+  if(newN > 0) bits.push(newN === 1 ? "1 new word" : `${newN} new words`);
+  if(revN > 0) bits.push(revN === 1 ? "1 revision" : `${revN} revisions`);
+  const shape = bits.length ? bits.join(" and ") : "this session";
+  return `You covered ${shape}. Here's how it went:`;
+}
+
 function flashcardCompleteHtml(){
   const tally = STATE.vocab.sessionTally || {learning:0,getting_there:0,know_well:0};
   return `
     <div class="card" style="text-align:center;">
       <div style="font-size:40px;">🎉</div>
       <h2>Today's words done!</h2>
-      <p class="muted small">Here's how this session went:</p>
+      <p class="muted small">${sessionShapeLine()}</p>
       <div class="grid3" style="margin:14px 0;">
         <div class="stat-box"><div class="num">${tally.know_well||0}</div><div class="lbl">know well</div></div>
         <div class="stat-box"><div class="num">${tally.getting_there||0}</div><div class="lbl">getting there</div></div>
@@ -1984,7 +2080,12 @@ function renderSettings(){
     <div class="card">
       <h3>Daily practice</h3>
       <label class="field-label">New words per day</label>
-      <input type="number" id="set-wordcount" min="3" max="20" value="${STATE.settings.dailyWordCount}">
+      <input type="number" id="set-wordcount" min="0" max="20" value="${num(STATE.settings.dailyNewWordCount, 1)}">
+      <p class="tiny muted" style="margin-top:6px;">Today's new word${num(STATE.settings.dailyNewWordCount,1)===1?'':'s'} always come${num(STATE.settings.dailyNewWordCount,1)===1?'s':''} first, picked at random from the words you haven't studied yet. Set this to 0 to pause new words and only revise.</p>
+
+      <label class="field-label" style="margin-top:12px;">Maximum reviews per day</label>
+      <input type="number" id="set-reviewcap" min="1" max="100" value="${num(STATE.settings.dailyReviewCap, 20)}">
+      <p class="tiny muted" style="margin-top:6px;">After the new word, every word that's due comes back for revision. This is just a safety limit so returning after a long break doesn't produce a huge session — anything over it stays due and appears the next day.</p>
     </div>
 
     <div class="card">
@@ -2076,11 +2177,30 @@ function renderSettings(){
 
   document.querySelector('[data-act="close"]').onclick = ()=>navigateTo(lastNonSettingsView || "dashboard");
 
+  /* Note: a plain "change" event also fires when the field is merely focused and
+     blurred, so both handlers no-op unless the value genuinely differs — otherwise
+     tapping through Settings would silently rebuild an in-progress session and
+     throw away your place in it. */
   document.getElementById("set-wordcount").addEventListener("change", e=>{
     let v = parseInt(e.target.value,10);
-    if(isNaN(v) || v<1) v=5;
-    v = Math.min(30, Math.max(1,v));
-    STATE.settings.dailyWordCount = v;
+    if(isNaN(v) || v<0) v = 1;
+    v = Math.min(20, Math.max(0, v));
+    e.target.value = v;
+    if(v === num(STATE.settings.dailyNewWordCount, 1)) return;
+    STATE.settings.dailyNewWordCount = v;
+    resetTodaysStack();
+    saveState();
+    renderSettings();
+  });
+
+  document.getElementById("set-reviewcap").addEventListener("change", e=>{
+    let v = parseInt(e.target.value,10);
+    if(isNaN(v) || v<1) v = 20;
+    v = Math.min(100, Math.max(1, v));
+    e.target.value = v;
+    if(v === num(STATE.settings.dailyReviewCap, 20)) return;
+    STATE.settings.dailyReviewCap = v;
+    resetTodaysStack();
     saveState();
   });
 
